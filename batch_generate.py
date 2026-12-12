@@ -50,17 +50,25 @@ class BaseStorageAdapter:
 
 class ScalewayAdapter(BaseStorageAdapter):
     def __init__(self):
-        self.bucket = "streamlink-assets"
+        self.bucket = "media.streamlink.cloud"
         self.cdn_base = "https://media.streamlink.cloud"
         self.client = boto3.client(
             "s3", region_name="fr-par", endpoint_url="https://s3.fr-par.scw.cloud",
             aws_access_key_id=os.environ.get("SCW_ACCESS_KEY"),
             aws_secret_access_key=os.environ.get("SCW_SECRET_KEY"),
-            config=Config(s3={"addressing_style": "virtual"})
+            config=Config(s3={"addressing_style": "path"})
         )
 
     def upload(self, local_path, s3_key, content_type):
-        self.client.upload_file(local_path, self.bucket, s3_key, ExtraArgs={"ContentType": content_type, "ACL": "public-read"})
+        self.client.upload_file(
+            local_path,
+            self.bucket,
+            s3_key,
+            ExtraArgs={
+                "ContentType": content_type,
+                "StorageClass": "ONEZONE_IA"
+            }
+        )
         return f"{self.cdn_base}/{s3_key}"
 
 storage_engine = ScalewayAdapter()
