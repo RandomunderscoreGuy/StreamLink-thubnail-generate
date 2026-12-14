@@ -5,8 +5,8 @@ import urllib.parse
 import urllib.error
 import json
 import time
-from datetime import datetime
-import re
+import hashlib
+from datetime import datetime, timezone
 import boto3
 from botocore.config import Config
 
@@ -53,7 +53,9 @@ class ScalewayAdapter(BaseStorageAdapter):
         self.bucket = "media.streamlink.cloud"
         self.cdn_base = "https://media.streamlink.cloud"
         self.client = boto3.client(
-            "s3", region_name="fr-par", endpoint_url="https://s3.fr-par.scw.cloud",
+            "s3",
+            region_name="fr-par",
+            endpoint_url="https://s3.fr-par.scw.cloud",
             aws_access_key_id=os.environ.get("SCW_ACCESS_KEY"),
             aws_secret_access_key=os.environ.get("SCW_SECRET_KEY"),
             config=Config(s3={"addressing_style": "path"})
@@ -66,7 +68,8 @@ class ScalewayAdapter(BaseStorageAdapter):
             s3_key,
             ExtraArgs={
                 "ContentType": content_type,
-                "StorageClass": "ONEZONE_IA"
+                "StorageClass": "ONEZONE_IA",
+                "CacheControl": "public, max-age=31536000, immutable"
             }
         )
         return f"{self.cdn_base}/{s3_key}"
@@ -90,8 +93,8 @@ def update_db_status(raw_hash, status, poster_url=None, duration=0, res="NULL", 
     else:
         poster_val = f"'{poster_url.replace(chr(39), chr(39)*2)}'" if poster_url else "thumbnail"
         screenshots_val = "NULL" if poster_url else "screenshots"
-        res_val = f"'{res}'" if res != "NULL" else "NULL"
-        codec_val = f"'{codec}'" if codec != "NULL" else "NULL"
+        res_val = f"'{str(res).replace(chr(39), chr(39)*2)}'" if res != "NULL" else "NULL"
+        codec_val = f"'{str(codec).replace(chr(39), chr(39)*2)}'" if codec != "NULL" else "NULL"
 
         sql = (
             f"UPDATE global_assets SET thumbnail = {poster_val}, screenshots = {screenshots_val}, "
@@ -102,7 +105,10 @@ def update_db_status(raw_hash, status, poster_url=None, duration=0, res="NULL", 
             f"WHERE hash = '{safe_hash}';"
         )
 
-    subprocess.run(["npx", "wrangler", "d1", "execute", D1_DB_NAME, "--remote", "--command", sql], stdout=subprocess.DEVNULL)
+    subprocess.run(
+        ["wrangler", "d1", "execute", D1_DB_NAME, "--remote", "--command", sql],
+        stdout=subprocess.DEVNULL
+    )
 
 # ==========================================
 # 5. CONTINUOUS ENGINE LOOP
@@ -133,7 +139,11 @@ while True:
         LIMIT {BATCH_SIZE};
     """
 
-    result = subprocess.run(["npx", "wrangler", "d1", "execute", D1_DB_NAME, "--remote", "--command", fetch_sql, "--json"], capture_output=True, text=True)
+    result = subprocess.run(
+        ["wrangler", "d1", "execute", D1_DB_NAME, "--remote", "--command", fetch_sql, "--json"],
+        capture_output=True,
+        text=True
+    )
     try:
         raw_output = result.stdout.strip()
         if result.returncode != 0 or not raw_output:
@@ -172,18 +182,15 @@ while True:
             update_db_status(raw_hash, "FAILED_MALFORMED_HASH")
             continue
 
-        magnet_hash = raw_hash.split("urn:btih:")[1].split("||")[0].upper()
-        unique_file_id = f"{magnet_hash}_{re.sub(r'[^a-zA-Z0-9]', '_', name)}"
+        # Deterministic, opaque ID (Unicode-safe, hides filename & infohash)
+        asset_id = hashlib.sha256(raw_hash.encode("utf-8")).hexdigest()[:24]
+        month_prefix = datetime.now(timezone.utc).strftime("%Y-%m")
 
-        poster_key = f"thumbnails/{unique_file_id}_hq_poster.jpg"
-        preview_key = f"thumbnails/{unique_file_id}_hq_preview.mp4"
+        poster_key = f"thumbnails/{month_prefix}/{asset_id}_p.jpg"
+        preview_key = f"thumbnails/{month_prefix}/{asset_id}_v.mp4"
 
         poster_file, preview_file = "thumbnail.jpg", "preview.mp4"
-
-        if os.path.exists(poster_file):
-            os.remove(poster_file)
-        if os.path.exists(preview_file):
-            os.remove(preview_file)
+        clip_files = []
 
         try:
             # 1. Resolve Direct URL (passes fileId so TorBox hits the fast path)
@@ -275,7 +282,6 @@ while True:
             ]
 
             log("   📥 Extracting animation frames with CDN Retry Logic...")
-            clip_files = []
             animation_failed = False
             MAX_RETRIES = 3
 
@@ -309,7 +315,7 @@ while True:
 
                 time.sleep(3.5)
 
-            log("   📸 Extracting 1280px HQ Poster from raw source...")
+            log("   📸 Extracting 1280px HQ JPEG Poster from raw source...")
             try:
                 subprocess.run([
                     "ffmpeg", "-y", "-v", "error",
@@ -327,6 +333,8 @@ while True:
                         "-qscale:v", "2",
                         "-vf", "scale=1280:-2:flags=lanczos", poster_file
                     ], check=True)
+                else:
+                    raise poster_err
 
             cdn_poster = storage_engine.upload(f"./{poster_file}", poster_key, "image/jpeg")
 
@@ -336,7 +344,8 @@ while True:
                     "ffmpeg", "-y", "-v", "fatal", "-err_detect", "ignore_err",
                     "-i", clip_files[0], "-i", clip_files[1], "-i", clip_files[2], "-i", clip_files[3], "-i", clip_files[4],
                     "-filter_complex", "[0:v][1:v][2:v][3:v][4:v]concat=n=5:v=1:a=0[v]",
-                    "-map", "[v]", "-c:v", "libx264", "-preset", "faster", "-crf", "24", "-pix_fmt", "yuv420p", "-an", preview_file
+                    "-map", "[v]", "-c:v", "libx264", "-preset", "faster", "-crf", "24",
+                    "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-an", preview_file
                 ], timeout=TIMEOUT_SEC, check=True)
 
                 log("   ☁️ Uploading V2 Previews to Scaleway...")
@@ -348,10 +357,6 @@ while True:
                 update_db_status(raw_hash, "POSTER_ONLY", cdn_poster, duration, resolution, codec, audio_channels, is_hdr)
                 completed_updates.append({"hash": raw_hash, "targetUrl": target_url, "posterUrl": cdn_poster})
 
-            for clip in clip_files:
-                if os.path.exists(clip):
-                    os.remove(clip)
-
             log("   ✅ Upload & DB Update Complete!")
 
         except urllib.error.HTTPError as e:
@@ -361,6 +366,10 @@ while True:
         except Exception as e:
             log(f"   ❌ ERROR: {e}")
             update_db_status(raw_hash, "FAILED")
+        finally:
+            for temp_file in [poster_file, preview_file, *clip_files]:
+                if os.path.exists(temp_file):
+                    os.remove(temp_file)
 
     if completed_updates:
         log(f"   🔔 Pinging Bulk Webhook to route {len(completed_updates)} new posters...")
