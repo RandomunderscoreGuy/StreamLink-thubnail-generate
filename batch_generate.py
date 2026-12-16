@@ -186,10 +186,10 @@ while True:
         asset_id = hashlib.sha256(raw_hash.encode("utf-8")).hexdigest()[:24]
         month_prefix = datetime.now(timezone.utc).strftime("%Y-%m")
 
-        poster_key = f"thumbnails/{month_prefix}/{asset_id}_p.jpg"
+        poster_key = f"thumbnails/{month_prefix}/{asset_id}_p.webp"
         preview_key = f"thumbnails/{month_prefix}/{asset_id}_v.mp4"
 
-        poster_file, preview_file = "thumbnail.jpg", "preview.mp4"
+        poster_file, preview_file = "thumbnail.webp", "preview.mp4"
         clip_files = []
 
         try:
@@ -252,20 +252,20 @@ while True:
 
             time.sleep(1)
 
-            # 3. Short Videos (<120s) -> JPEG Poster Only
+            # 3. Short Videos (<120s) -> WebP Poster Only
             if duration < 120:
-                log("   ⏩ Short video. Generating HQ JPEG poster only...")
+                log("   ⏩ Short video. Generating HQ WebP poster only...")
                 seek_time = "00:00:00" if duration <= 1 else "00:00:01"
                 subprocess.run([
                     "ffmpeg", "-y", "-v", "error",
                     *FFMPEG_NET_FLAGS,
                     "-ss", seek_time,
                     "-i", direct_url, "-frames:v", "1",
-                    "-qscale:v", "2",
+                    "-c:v", "libwebp", "-quality", "78", "-compression_level", "6",
                     "-vf", "scale=1280:-2:flags=lanczos", poster_file
                 ], timeout=TIMEOUT_SEC, check=True)
 
-                cdn_poster = storage_engine.upload(f"./{poster_file}", poster_key, "image/jpeg")
+                cdn_poster = storage_engine.upload(f"./{poster_file}", poster_key, "image/webp")
                 update_db_status(raw_hash, "SKIPPED_SHORT", cdn_poster, duration, resolution, codec, audio_channels, is_hdr)
                 completed_updates.append({"hash": raw_hash, "targetUrl": target_url, "posterUrl": cdn_poster})
                 continue
@@ -296,7 +296,7 @@ while True:
                             *FFMPEG_HTTP_SEEK,
                             "-ss", str(t), "-t", "1", "-i", direct_url,
                             "-vf", "scale=640:-2:flags=lanczos,fps=10",
-                            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", "-an",
+                            "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-an",
                             clip_name
                         ], timeout=90, check=True)
 
@@ -315,13 +315,13 @@ while True:
 
                 time.sleep(3.5)
 
-            log("   📸 Extracting 1280px HQ JPEG Poster from raw source...")
+            log("   📸 Extracting 1280px HQ WebP Poster from raw source...")
             try:
                 subprocess.run([
                     "ffmpeg", "-y", "-v", "error",
                     *FFMPEG_HTTP_SEEK,
                     "-ss", str(t1), "-i", direct_url, "-frames:v", "1",
-                    "-qscale:v", "2",
+                    "-c:v", "libwebp", "-quality", "78", "-compression_level", "6",
                     "-vf", "scale=1280:-2:flags=lanczos", poster_file
                 ], timeout=TIMEOUT_SEC, check=True)
             except Exception as poster_err:
@@ -330,22 +330,22 @@ while True:
                     subprocess.run([
                         "ffmpeg", "-y", "-v", "error",
                         "-i", clip_files[0], "-frames:v", "1",
-                        "-qscale:v", "2",
+                        "-c:v", "libwebp", "-quality", "78", "-compression_level", "6",
                         "-vf", "scale=1280:-2:flags=lanczos", poster_file
                     ], check=True)
                 else:
                     raise poster_err
 
-            cdn_poster = storage_engine.upload(f"./{poster_file}", poster_key, "image/jpeg")
+            cdn_poster = storage_engine.upload(f"./{poster_file}", poster_key, "image/webp")
 
             if not animation_failed and len(clip_files) == 5:
-                log("   🧬 Stitching local files into Cinematic MP4 Preview...")
+                log("   🧬 Stitching local files into Compact HQ MP4 Preview...")
                 subprocess.run([
                     "ffmpeg", "-y", "-v", "fatal", "-err_detect", "ignore_err",
                     "-i", clip_files[0], "-i", clip_files[1], "-i", clip_files[2], "-i", clip_files[3], "-i", clip_files[4],
                     "-filter_complex", "[0:v][1:v][2:v][3:v][4:v]concat=n=5:v=1:a=0[v]",
-                    "-map", "[v]", "-c:v", "libx264", "-preset", "faster", "-crf", "24",
-                    "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-an", preview_file
+                    "-map", "[v]", "-c:v", "libx264", "-preset", "veryslow", "-crf", "28",
+                    "-profile:v", "main", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-an", preview_file
                 ], timeout=TIMEOUT_SEC, check=True)
 
                 log("   ☁️ Uploading V2 Previews to Scaleway...")
