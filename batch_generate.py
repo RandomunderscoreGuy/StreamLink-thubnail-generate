@@ -81,7 +81,7 @@ class BackblazeAdapter(BaseStorageAdapter):
         os.environ.setdefault("AWS_RESPONSE_CHECKSUM_VALIDATION", "when_required")
 
         self.bucket = (os.environ.get("B2_BUCKET_NAME") or "sl-media-m2").strip()
-        self.cdn_base = (os.environ.get("B2_CDN_BASE") or "https://m2.streamlink.cloud").strip().rstrip("/")
+        self.cdn_base = (os.environ.get("B2_CDN_BASE") or "https://media2.streamlink.cloud").strip().rstrip("/")
         endpoint = (os.environ.get("B2_ENDPOINT_URL") or "https://s3.us-east-005.backblazeb2.com").strip()
         if endpoint and not endpoint.startswith("http"):
             endpoint = f"https://{endpoint}"
