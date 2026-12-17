@@ -39,7 +39,7 @@ headers = {
 
 MAX_RUNTIME_SEC = 5.75 * 3600
 ENGINE_START_TIME = time.time()
-ACTIVE_STORAGE = os.environ.get("ACTIVE_STORAGE", "scaleway").lower()
+ACTIVE_STORAGE = (os.environ.get("ACTIVE_STORAGE") or "scaleway").strip().lower()
 
 # ==========================================
 # 3. MULTI-CLOUD STORAGE ADAPTERS
@@ -74,7 +74,49 @@ class ScalewayAdapter(BaseStorageAdapter):
         )
         return f"{self.cdn_base}/{s3_key}"
 
-storage_engine = ScalewayAdapter()
+class BackblazeAdapter(BaseStorageAdapter):
+    def __init__(self):
+        # Prevent modern boto3 (>=1.36) from sending unsupported checksum headers to B2
+        os.environ.setdefault("AWS_REQUEST_CHECKSUM_CALCULATION", "when_required")
+        os.environ.setdefault("AWS_RESPONSE_CHECKSUM_VALIDATION", "when_required")
+
+        self.bucket = (os.environ.get("B2_BUCKET_NAME") or "sl-media-m2").strip()
+        self.cdn_base = (os.environ.get("B2_CDN_BASE") or "https://m2.streamlink.cloud").strip().rstrip("/")
+        endpoint = (os.environ.get("B2_ENDPOINT_URL") or "https://s3.us-east-005.backblazeb2.com").strip()
+        if endpoint and not endpoint.startswith("http"):
+            endpoint = f"https://{endpoint}"
+
+        key_id = (os.environ.get("B2_KEY_ID") or "").strip()
+        app_key = (os.environ.get("B2_APP_KEY") or "").strip()
+        if not key_id or not app_key:
+            log("❌ B2_KEY_ID or B2_APP_KEY missing from environment variables!")
+            exit(1)
+
+        # Auto-extract region from endpoint (e.g. s3.us-east-005.backblazeb2.com -> us-east-005)
+        region = endpoint.split("s3.")[1].split(".")[0] if "s3." in endpoint else "us-east-005"
+
+        self.client = boto3.client(
+            "s3",
+            region_name=region,
+            endpoint_url=endpoint,
+            aws_access_key_id=key_id,
+            aws_secret_access_key=app_key,
+            config=Config(s3={"addressing_style": "path"})
+        )
+
+    def upload(self, local_path, s3_key, content_type):
+        self.client.upload_file(
+            local_path,
+            self.bucket,
+            s3_key,
+            ExtraArgs={
+                "ContentType": content_type,
+                "CacheControl": "public, max-age=31536000, immutable"
+            }
+        )
+        return f"{self.cdn_base}/{s3_key}"
+
+storage_engine = BackblazeAdapter() if ACTIVE_STORAGE == "b2" else ScalewayAdapter()
 
 # ==========================================
 # 4. DATABASE UPDATE HELPER (Primary Key Lookup)
@@ -113,7 +155,7 @@ def update_db_status(raw_hash, status, poster_url=None, duration=0, res="NULL", 
 # ==========================================
 # 5. CONTINUOUS ENGINE LOOP
 # ==========================================
-log("🚀 Starting Continuous 6-Hour Preview Engine (V2 HQ Edition - JPEG & MP4)...")
+log(f"🚀 Starting Continuous 6-Hour Preview Engine (V2 HQ Edition - WebP & MP4 | Storage: {ACTIVE_STORAGE.upper()})...")
 
 FFMPEG_NET_FLAGS = [
     "-user_agent", headers["User-Agent"],
@@ -183,11 +225,13 @@ while True:
             continue
 
         # Deterministic, opaque ID (Unicode-safe, hides filename & infohash)
-        asset_id = hashlib.sha256(raw_hash.encode("utf-8")).hexdigest()[:24]
+        hash_len = 16 if ACTIVE_STORAGE == "b2" else 24
+        asset_id = hashlib.sha256(raw_hash.encode("utf-8")).hexdigest()[:hash_len]
         month_prefix = datetime.now(timezone.utc).strftime("%Y-%m")
+        key_prefix = month_prefix if ACTIVE_STORAGE == "b2" else f"thumbnails/{month_prefix}"
 
-        poster_key = f"thumbnails/{month_prefix}/{asset_id}_p.webp"
-        preview_key = f"thumbnails/{month_prefix}/{asset_id}_v.mp4"
+        poster_key = f"{key_prefix}/{asset_id}_p.webp"
+        preview_key = f"{key_prefix}/{asset_id}_v.mp4"
 
         poster_file, preview_file = "thumbnail.webp", "preview.mp4"
         clip_files = []
@@ -270,7 +314,7 @@ while True:
                 completed_updates.append({"hash": raw_hash, "targetUrl": target_url, "posterUrl": cdn_poster})
                 continue
 
-            # 4. Long Videos -> JPEG Poster & MP4 Preview
+            # 4. Long Videos -> WebP Poster & MP4 Preview
             t1, t2, t3, t4, t5 = [round(duration * p, 2) for p in [0.10, 0.30, 0.50, 0.70, 0.90]]
             log("   ⚙️ Generating HQ V2 assets...")
 
@@ -348,7 +392,7 @@ while True:
                     "-profile:v", "main", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-an", preview_file
                 ], timeout=TIMEOUT_SEC, check=True)
 
-                log("   ☁️ Uploading V2 Previews to Scaleway...")
+                log(f"   ☁️ Uploading V2 Previews to {ACTIVE_STORAGE.upper()}...")
                 cdn_preview = storage_engine.upload(f"./{preview_file}", preview_key, "video/mp4")
                 update_db_status(raw_hash, cdn_preview, cdn_poster, duration, resolution, codec, audio_channels, is_hdr)
                 completed_updates.append({"hash": raw_hash, "targetUrl": target_url, "posterUrl": cdn_poster})
